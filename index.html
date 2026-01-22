@@ -1,0 +1,80 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>I.M.A.G.E. | Accountability</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=Playfair+Display:ital,wght@0,400;0,700;1,400&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --gold: #C5A059;
+      --gold-dark: #9A7B4F;
+      --gold-light: #F4EBD0;
+      --white: #FFFFFF;
+      --cream: #FCF9F2;
+    }
+    body {
+      font-family: 'Inter', sans-serif;
+      background-color: var(--cream);
+      color: #4A4031;
+    }
+    .font-serif {
+      font-family: 'Playfair Display', serif;
+    }
+    input, textarea, select {
+      color: var(--gold-dark) !important;
+      background-color: var(--white) !important;
+      border-color: var(--gold-light) !important;
+      caret-color: var(--gold) !important;
+    }
+    input:focus, textarea:focus, select:focus {
+      border-color: var(--gold) !important;
+      box-shadow: 0 0 0 4px rgba(197, 160, 89, 0.15) !important;
+      outline: none;
+    }
+    ::selection {
+      background: var(--gold-light);
+      color: var(--gold-dark);
+    }
+    .gold-gradient {
+      background: linear-gradient(135deg, var(--gold) 0%, var(--gold-dark) 100%);
+    }
+    .gold-text-gradient {
+      background: linear-gradient(135deg, var(--gold) 0%, var(--gold-dark) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .animate-fade-in {
+      animation: fadeIn 0.8s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .animate-spin-slow {
+      animation: spin 12s linear infinite;
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(20px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+  </style>
+<script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@^19.2.3",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
+    "react/": "https://esm.sh/react@^19.2.3/",
+    "@google/genai": "https://esm.sh/@google/genai@^1.38.0"
+  }
+}
+</script>
+</head>
+<body>
+  <div id="root"></div>
+</body>
+</html>

@@ -1,0 +1,8 @@
+{
+  "name": "I.M.A.G.E. Accountability",
+  "description": "A private, cohort-based accountability app focused on calm, reflective goal tracking and daily check-ins.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
