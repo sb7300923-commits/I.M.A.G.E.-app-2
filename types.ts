@@ -10,6 +10,7 @@ export interface User {
   email: string;
   cohortId?: string | null;
   role: UserRole;
+  onboardingCompleted?: boolean; // Tracks if the user has setup their first goal
   createdAt: number;
   lastLoginAt: number;
 }
@@ -26,11 +27,14 @@ export interface Cohort {
 export interface Goal {
   goalId: string;
   userId: string;
+  cohortId: string; // Bound to a specific cohort journey
   title: string;
   description: string;
   category?: string;
-  frequency: number; // times per week
+  frequency: number; // times per week (derived from daysOfWeek length)
+  daysOfWeek: number[]; // [0-6] where 0 is Sunday
   durationMinutes: number; // planned duration per session
+  reminderTime?: string; // HH:mm format for daily nudge
   startDate: number;
   endDate: number;
   status: GoalStatus;
@@ -45,6 +49,7 @@ export interface GoalLog {
 export interface CheckIn {
   checkInId: string;
   userId: string;
+  cohortId: string; // Bound to a specific cohort journey
   date: string; // YYYY-MM-DD
   mood: string;
   reflection: string;
@@ -55,6 +60,7 @@ export interface CheckIn {
 export interface WeeklyEvaluation {
   evaluationId: string;
   userId: string;
+  cohortId: string; // Bound to a specific cohort journey
   weekNumber: number;
   startDate: string;
   endDate: string;

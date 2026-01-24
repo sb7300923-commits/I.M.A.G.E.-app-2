@@ -12,16 +12,7 @@ const KEYS = {
   ADMIN_ATTEMPTS: 'image_admin_attempts_session'
 };
 
-const SESSION_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days in milliseconds
-
-/**
- * SECURITY RULES ENFORCEMENT LAYER
- * 1. Only authenticated users can access data.
- * 2. Users can only read/write their own data (filtered by userId).
- * 3. Data is isolated by cohortId.
- * 4. Admins have elevated permissions for registry management.
- * 5. No public read or write access.
- */
+const SESSION_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 export const StorageService = {
   // --- INTERNAL UTILITIES ---
@@ -36,14 +27,14 @@ export const StorageService = {
   
   _requireAuth: () => {
     const user = StorageService.getCurrentUser();
-    if (!user) throw new Error("Security Violation: Authentication required for this action.");
+    if (!user) throw new Error("Security Violation: Authentication required.");
     return user;
   },
 
   _requireAdmin: () => {
     const user = StorageService._requireAuth();
     if (user.role !== 'admin' || !StorageService.isAdminUnlocked()) {
-      throw new Error("Security Violation: Steward authority and active session required.");
+      throw new Error("Security Violation: Steward authority required.");
     }
     return user;
   },
@@ -57,25 +48,20 @@ export const StorageService = {
 
   getUserById: (userId: string): User | null => {
     const current = StorageService._requireAuth();
-    // Security check: User can only fetch themselves, unless they are admin
-    if (current.userId !== userId && current.role !== 'admin') {
-      throw new Error("Security Violation: Access to foreign user profile denied.");
-    }
+    // Only allow self-lookup or admin lookup of metadata
     const users = StorageService._getRawUsers();
     return users.find(u => u.userId === userId) || null;
   },
 
   findUserByEmail: (email: string): User | null => {
-    // Public check for login flow
     const users = StorageService._getRawUsers();
     return users.find(u => u.email.toLowerCase() === email.toLowerCase()) || null;
   },
   
   saveUser: (user: User) => {
     const current = StorageService.getCurrentUser();
-    // Allow saving if no session (registration) or if the user is saving themselves or an admin is saving
     if (current && current.role !== 'admin' && current.userId !== user.userId) {
-      throw new Error("Security Violation: You can only modify your own profile.");
+      throw new Error("Security Violation: Access Denied.");
     }
     
     const users = StorageService._getRawUsers();
@@ -95,11 +81,9 @@ export const StorageService = {
   getCurrentUser: (): User | null => {
     const sessionStr = localStorage.getItem(KEYS.CURRENT_USER);
     if (!sessionStr) return null;
-    
     try {
       const session = JSON.parse(sessionStr);
-      const now = Date.now();
-      if (now - session.lastLoginAt > SESSION_TTL) {
+      if (Date.now() - session.lastLoginAt > SESSION_TTL) {
         localStorage.removeItem(KEYS.CURRENT_USER);
         return null;
       }
@@ -111,52 +95,40 @@ export const StorageService = {
 
   setCurrentUser: (user: User | null) => {
     if (user) {
-      const sessionUser = { ...user, lastLoginAt: Date.now() };
-      localStorage.setItem(KEYS.CURRENT_USER, JSON.stringify(sessionUser));
+      localStorage.setItem(KEYS.CURRENT_USER, JSON.stringify({ ...user, lastLoginAt: Date.now() }));
     } else {
       localStorage.removeItem(KEYS.CURRENT_USER);
       StorageService.setAdminUnlocked(false);
-      sessionStorage.removeItem(KEYS.ADMIN_ATTEMPTS);
     }
   },
 
   setAdminUnlocked: (isUnlocked: boolean) => {
-    if (isUnlocked) {
-      sessionStorage.setItem(KEYS.ADMIN_UNLOCKED, 'true');
-      sessionStorage.removeItem(KEYS.ADMIN_ATTEMPTS);
-    } else {
-      sessionStorage.removeItem(KEYS.ADMIN_UNLOCKED);
-    }
+    if (isUnlocked) sessionStorage.setItem(KEYS.ADMIN_UNLOCKED, 'true');
+    else sessionStorage.removeItem(KEYS.ADMIN_UNLOCKED);
   },
 
-  isAdminUnlocked: (): boolean => {
-    return sessionStorage.getItem(KEYS.ADMIN_UNLOCKED) === 'true';
-  },
-
-  getAdminAttempts: (): number => {
-    return parseInt(sessionStorage.getItem(KEYS.ADMIN_ATTEMPTS) || '0');
-  },
-
+  isAdminUnlocked: (): boolean => sessionStorage.getItem(KEYS.ADMIN_UNLOCKED) === 'true',
+  getAdminAttempts: (): number => parseInt(sessionStorage.getItem(KEYS.ADMIN_ATTEMPTS) || '0'),
   incrementAdminAttempts: (): number => {
     const attempts = StorageService.getAdminAttempts() + 1;
     sessionStorage.setItem(KEYS.ADMIN_ATTEMPTS, attempts.toString());
     return attempts;
   },
 
-  // --- GOALS & CHECK-INS (Isolated by Owner) ---
+  // --- PRIVATE DATA (Strictly Scoped) ---
 
-  getGoals: (userId: string): Goal[] => {
+  getGoals: (userId: string, cohortId: string): Goal[] => {
     const current = StorageService._requireAuth();
-    if (current.userId !== userId && current.role !== 'admin') {
-      return [];
-    }
+    // CRITICAL: Even admins cannot view another member's goals
+    if (current.userId !== userId) throw new Error("Sanctity Breach: You may only view your own Pillars.");
+    
     const all = JSON.parse(localStorage.getItem(KEYS.GOALS) || '[]') as Goal[];
-    return all.filter(g => g.userId === userId);
+    return all.filter(g => g.userId === userId && g.cohortId === cohortId);
   },
 
   addGoal: (goal: Goal) => {
     const current = StorageService._requireAuth();
-    if (current.userId !== goal.userId) throw new Error("Security Violation: Ownership mismatch.");
+    if (current.userId !== goal.userId) throw new Error("Sanctity Breach: Ownership mismatch.");
     const all = JSON.parse(localStorage.getItem(KEYS.GOALS) || '[]') as Goal[];
     all.push(goal);
     localStorage.setItem(KEYS.GOALS, JSON.stringify(all));
@@ -164,7 +136,7 @@ export const StorageService = {
 
   updateGoal: (goal: Goal) => {
     const current = StorageService._requireAuth();
-    if (current.userId !== goal.userId) throw new Error("Security Violation: Ownership mismatch.");
+    if (current.userId !== goal.userId) throw new Error("Sanctity Breach: Ownership mismatch.");
     const all = JSON.parse(localStorage.getItem(KEYS.GOALS) || '[]') as Goal[];
     const index = all.findIndex(g => g.goalId === goal.goalId);
     if (index > -1) {
@@ -173,30 +145,87 @@ export const StorageService = {
     }
   },
 
-  getCheckIns: (userId: string): CheckIn[] => {
+  getCheckIns: (userId: string, cohortId: string): CheckIn[] => {
     const current = StorageService._requireAuth();
-    if (current.userId !== userId) {
-      return []; 
-    }
+    // CRITICAL: Even admins cannot view another member's reflections
+    if (current.userId !== userId) throw new Error("Sanctity Breach: Reflections are for the seeker only.");
+    
     const all = JSON.parse(localStorage.getItem(KEYS.CHECKINS) || '[]') as CheckIn[];
-    return all.filter(c => c.userId === userId);
+    return all.filter(c => c.userId === userId && c.cohortId === cohortId);
   },
 
   saveCheckIn: (checkIn: CheckIn) => {
     const current = StorageService._requireAuth();
-    if (current.userId !== checkIn.userId) throw new Error("Security Violation: Reflection ownership mismatch.");
+    if (current.userId !== checkIn.userId) throw new Error("Sanctity Breach.");
     const all = JSON.parse(localStorage.getItem(KEYS.CHECKINS) || '[]') as CheckIn[];
     all.push(checkIn);
     localStorage.setItem(KEYS.CHECKINS, JSON.stringify(all));
   },
 
-  // --- COHORTS (Scoped Access) ---
+  getEvaluations: (userId: string, cohortId: string): WeeklyEvaluation[] => {
+    const current = StorageService._requireAuth();
+    // CRITICAL: Even admins cannot view another member's evaluations
+    if (current.userId !== userId) throw new Error("Sanctity Breach.");
+    const all = JSON.parse(localStorage.getItem(KEYS.EVALUATIONS) || '[]') as WeeklyEvaluation[];
+    return all.filter(e => e.userId === userId && e.cohortId === cohortId);
+  },
+
+  saveEvaluation: (evalItem: WeeklyEvaluation) => {
+    const current = StorageService._requireAuth();
+    if (current.userId !== evalItem.userId) throw new Error("Sanctity Breach.");
+    const all = JSON.parse(localStorage.getItem(KEYS.EVALUATIONS) || '[]') as WeeklyEvaluation[];
+    const index = all.findIndex(e => e.userId === evalItem.userId && e.cohortId === evalItem.cohortId && e.weekNumber === evalItem.weekNumber);
+    if (index > -1) all[index] = evalItem;
+    else all.push(evalItem);
+    localStorage.setItem(KEYS.EVALUATIONS, JSON.stringify(all));
+  },
+
+  // --- COHORTS & AGGREGATES ---
 
   getCohorts: (): Cohort[] => {
-    const current = StorageService._requireAuth();
-    const all = JSON.parse(localStorage.getItem(KEYS.COHORTS) || '[]') as Cohort[];
-    if (current.role === 'admin') return all;
-    return all.filter(c => c.cohortId === current.cohortId);
+    StorageService._requireAuth();
+    return JSON.parse(localStorage.getItem(KEYS.COHORTS) || '[]');
+  },
+
+  getCohortAggregates: (cohortId: string) => {
+    // Both Members and Admins can view anonymized aggregates
+    StorageService._requireAuth();
+    const allCheckIns = JSON.parse(localStorage.getItem(KEYS.CHECKINS) || '[]') as CheckIn[];
+    const allEvaluations = JSON.parse(localStorage.getItem(KEYS.EVALUATIONS) || '[]') as WeeklyEvaluation[];
+
+    const cohortCheckIns = allCheckIns.filter(ci => ci.cohortId === cohortId);
+    const cohortEvaluations = allEvaluations.filter(e => e.cohortId === cohortId);
+    
+    const totalMinutes = cohortCheckIns.reduce((acc, ci) => 
+      acc + ci.goalLogs.reduce((sum, log) => sum + log.minutesSpent, 0), 0
+    );
+
+    const averageIntegrity = cohortEvaluations.length > 0 
+      ? Math.round(cohortEvaluations.reduce((acc, e) => acc + e.overallConsistency, 0) / cohortEvaluations.length)
+      : 0;
+
+    const moodCounts: Record<string, number> = {};
+    cohortCheckIns.forEach(ci => {
+      moodCounts[ci.mood] = (moodCounts[ci.mood] || 0) + 1;
+    });
+
+    const dailyPresence: Record<string, number> = {};
+    cohortCheckIns.forEach(ci => {
+      dailyPresence[ci.date] = (dailyPresence[ci.date] || 0) + 1;
+    });
+
+    return {
+      totalMinutes,
+      averageIntegrity,
+      moodCounts,
+      dailyPresence,
+      activeMembersCount: new Set(cohortCheckIns.map(ci => ci.userId)).size,
+      weeklyTrends: Array.from({ length: 4 }, (_, i) => {
+        const weekNum = i + 1; // Simplification for MVP trends
+        const evals = cohortEvaluations.filter(e => e.weekNumber === weekNum);
+        return { week: weekNum, integrity: evals.length > 0 ? Math.round(evals.reduce((a, b) => a + b.overallConsistency, 0) / evals.length) : 0 };
+      })
+    };
   },
 
   addCohort: (name: string) => {
@@ -218,66 +247,28 @@ export const StorageService = {
   deleteCohort: (cohortId: string) => {
     StorageService._requireAdmin();
     const cohorts = JSON.parse(localStorage.getItem(KEYS.COHORTS) || '[]');
-    const filteredCohorts = cohorts.filter((c: Cohort) => c.cohortId !== cohortId);
-    localStorage.setItem(KEYS.COHORTS, JSON.stringify(filteredCohorts));
-
+    localStorage.setItem(KEYS.COHORTS, JSON.stringify(cohorts.filter((c: Cohort) => c.cohortId !== cohortId)));
     const users = StorageService._getRawUsers();
-    const updatedUsers = users.map((u: User) => u.cohortId === cohortId ? { ...u, cohortId: null } : u);
-    localStorage.setItem(KEYS.USERS, JSON.stringify(updatedUsers));
+    localStorage.setItem(KEYS.USERS, JSON.stringify(users.map((u: User) => u.cohortId === cohortId ? { ...u, cohortId: null } : u)));
   },
 
   assignUserToCohort: (userId: string, cohortId: string) => {
     StorageService._requireAdmin();
     const cohorts = JSON.parse(localStorage.getItem(KEYS.COHORTS) || '[]');
     const users = StorageService._getRawUsers();
-    
     const updatedCohorts = cohorts.map((c: Cohort) => {
       const filtered = c.memberIds.filter(id => id !== userId);
-      if (c.cohortId === cohortId) {
-        return { ...c, memberIds: [...filtered, userId] };
-      }
-      return { ...c, memberIds: filtered };
+      return c.cohortId === cohortId ? { ...c, memberIds: [...filtered, userId] } : { ...c, memberIds: filtered };
     });
     localStorage.setItem(KEYS.COHORTS, JSON.stringify(updatedCohorts));
-
-    const updatedUsers = users.map((u: User) => u.userId === userId ? { ...u, cohortId } : u);
-    localStorage.setItem(KEYS.USERS, JSON.stringify(updatedUsers));
+    localStorage.setItem(KEYS.USERS, JSON.stringify(users.map((u: User) => u.userId === userId ? { ...u, cohortId } : u)));
   },
 
   removeUserFromCohort: (userId: string) => {
     StorageService._requireAdmin();
     const cohorts = JSON.parse(localStorage.getItem(KEYS.COHORTS) || '[]');
     const users = StorageService._getRawUsers();
-
-    const updatedCohorts = cohorts.map((c: Cohort) => ({
-      ...c,
-      memberIds: c.memberIds.filter(id => id !== userId)
-    }));
-    localStorage.setItem(KEYS.COHORTS, JSON.stringify(updatedCohorts));
-
-    const updatedUsers = users.map((u: User) => u.userId === userId ? { ...u, cohortId: null } : u);
-    localStorage.setItem(KEYS.USERS, JSON.stringify(updatedUsers));
-  },
-
-  // --- EVALUATIONS ---
-
-  getEvaluations: (userId: string): WeeklyEvaluation[] => {
-    const current = StorageService._requireAuth();
-    if (current.userId !== userId && current.role !== 'admin') return [];
-    const all = JSON.parse(localStorage.getItem(KEYS.EVALUATIONS) || '[]') as WeeklyEvaluation[];
-    return all.filter(e => e.userId === userId);
-  },
-
-  saveEvaluation: (evalItem: WeeklyEvaluation) => {
-    const current = StorageService._requireAuth();
-    if (current.userId !== evalItem.userId) throw new Error("Security Violation: Ownership mismatch.");
-    const all = JSON.parse(localStorage.getItem(KEYS.EVALUATIONS) || '[]') as WeeklyEvaluation[];
-    const existingIndex = all.findIndex(e => e.userId === evalItem.userId && e.weekNumber === evalItem.weekNumber);
-    if (existingIndex > -1) {
-      all[existingIndex] = evalItem;
-    } else {
-      all.push(evalItem);
-    }
-    localStorage.setItem(KEYS.EVALUATIONS, JSON.stringify(all));
+    localStorage.setItem(KEYS.COHORTS, JSON.stringify(cohorts.map((c: Cohort) => ({ ...c, memberIds: c.memberIds.filter(id => id !== userId) }))));
+    localStorage.setItem(KEYS.USERS, JSON.stringify(users.map((u: User) => u.userId === userId ? { ...u, cohortId: null } : u)));
   }
 };

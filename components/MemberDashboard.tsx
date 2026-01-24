@@ -1,77 +1,195 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { User, Goal, CheckIn, Cohort, GoalLog, GoalStatus, WeeklyEvaluation } from '../types';
 import { StorageService } from '../services/storage';
 import { GeminiService } from '../services/geminiService';
-import { MOODS } from '../constants';
+import { MOODS, DAYS } from '../constants';
 
 interface MemberDashboardProps {
   user: User;
 }
 
 const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
+  const [localUser, setLocalUser] = useState<User>(user);
+  const [activeArea, setActiveArea] = useState<'collective' | 'personal'>('personal');
   const [goals, setGoals] = useState<Goal[]>([]);
   const [checkIns, setCheckIns] = useState<CheckIn[]>([]);
   const [cohort, setCohort] = useState<Cohort | null>(null);
   const [evaluations, setEvaluations] = useState<WeeklyEvaluation[]>([]);
   const [activeTab, setActiveTab] = useState<'daily' | 'summation'>('daily');
 
+  // Reminders & Notifications State
+  const [notificationStatus, setNotificationStatus] = useState<NotificationPermission>('default');
+  const [activeNudges, setActiveNudges] = useState<Record<string, string>>({});
+
+  // Collective State
+  const [collectiveOracleText, setCollectiveOracleText] = useState<string>('');
+  const [isOracleLoading, setIsOracleLoading] = useState(false);
+
   // Goal Form State
   const [showGoalForm, setShowGoalForm] = useState(false);
   const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
   const [goalTitle, setGoalTitle] = useState('');
-  const [goalCategory, setGoalCategory] = useState('');
-  const [goalFrequency, setGoalFrequency] = useState(3);
+  const [goalDays, setGoalDays] = useState<number[]>([1, 2, 3, 4, 5]); // Default weekdays
   const [goalDuration, setGoalDuration] = useState(30);
-  const [goalEndDate, setGoalEndDate] = useState('');
+  const [goalReminderTime, setGoalReminderTime] = useState('09:00');
 
   // Check-In Form State
-  const [showCheckInForm, setShowCheckInForm] = useState(false);
-  const [checkInMood, setCheckInMood] = useState('');
+  const [focusedGoal, setFocusedGoal] = useState<Goal | null>(null);
+  const [checkInMood, setCheckInMood] = useState('Calm');
   const [checkInReflection, setCheckInReflection] = useState('');
-  const [currentGoalLogs, setCurrentGoalLogs] = useState<Record<string, number>>({});
+  const [checkInMins, setCheckInMins] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Evaluation State
+  // Onboarding
+  const [onboardingStep, setOnboardingStep] = useState(1);
+  const [onboardingGoal, setOnboardingGoal] = useState({
+    title: '',
+    daysOfWeek: [1, 2, 3, 4, 5],
+    duration: 30,
+    reflection: '',
+    reminderTime: '09:00'
+  });
+
   const [isEvaluating, setIsEvaluating] = useState(false);
 
+  // Anonymized Aggregates (Privacy Guarded)
+  const aggregates = useMemo(() => {
+    if (!localUser.cohortId) return null;
+    return StorageService.getCohortAggregates(localUser.cohortId);
+  }, [localUser.cohortId, checkIns, evaluations]);
+
   useEffect(() => {
-    setGoals(StorageService.getGoals(user.userId));
-    const allCheckIns = StorageService.getCheckIns(user.userId);
+    if (!localUser.cohortId) return;
+
+    // Strict user-scoped data fetching
+    setGoals(StorageService.getGoals(localUser.userId, localUser.cohortId));
+    const allCheckIns = StorageService.getCheckIns(localUser.userId, localUser.cohortId);
     setCheckIns(allCheckIns.reverse());
-    setEvaluations(StorageService.getEvaluations(user.userId).reverse());
+    setEvaluations(StorageService.getEvaluations(localUser.userId, localUser.cohortId).reverse());
 
-    if (user.cohortId) {
-      const cohorts = StorageService.getCohorts();
-      const userCohort = cohorts.find(c => c.cohortId === user.cohortId);
-      if (userCohort) setCohort(userCohort);
+    const cohorts = StorageService.getCohorts();
+    const userCohort = cohorts.find(c => c.cohortId === localUser.cohortId);
+    if (userCohort) setCohort(userCohort);
+
+    if ("Notification" in window) {
+      setNotificationStatus(Notification.permission);
     }
-  }, [user.userId, user.cohortId]);
+  }, [localUser.userId, localUser.cohortId]);
 
-  const resetGoalForm = () => {
-    setGoalTitle('');
-    setGoalCategory('');
-    setGoalFrequency(3);
-    setGoalDuration(30);
-    setGoalEndDate('');
-    setEditingGoal(null);
-    setShowGoalForm(false);
+  // Oracle effect
+  useEffect(() => {
+    if (activeArea === 'collective' && !collectiveOracleText && aggregates) {
+      loadCollectiveOracle();
+    }
+  }, [activeArea, aggregates]);
+
+  // Periodic Reminder Check
+  useEffect(() => {
+    const checkReminders = async () => {
+      const now = new Date();
+      const currentHHmm = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+      const todayStr = now.toISOString().split('T')[0];
+      const todayDay = now.getDay();
+
+      for (const goal of goals) {
+        if (goal.status !== 'active' || !goal.reminderTime) continue;
+        if (!goal.daysOfWeek.includes(todayDay)) continue;
+
+        const alreadyHonored = checkIns.some(ci => ci.date === todayStr && ci.goalLogs.some(log => log.goalId === goal.goalId));
+        if (!alreadyHonored && goal.reminderTime === currentHHmm && !activeNudges[goal.goalId]) {
+          const nudgeText = await GeminiService.generateNudgeText(goal.title);
+          setActiveNudges(prev => ({ ...prev, [goal.goalId]: nudgeText }));
+          if (notificationStatus === 'granted') {
+            new Notification("I.M.A.G.E. Invitation", { body: nudgeText, icon: '/favicon.ico' });
+          }
+        }
+      }
+    };
+    const interval = setInterval(checkReminders, 60000);
+    return () => clearInterval(interval);
+  }, [goals, checkIns, notificationStatus, activeNudges]);
+
+  const requestNotificationPermission = () => {
+    if ("Notification" in window) {
+      Notification.requestPermission().then(permission => {
+        setNotificationStatus(permission);
+      });
+    }
+  };
+
+  const toggleOnboardingDay = (day: number) => {
+    setOnboardingGoal(prev => {
+      const newDays = prev.daysOfWeek.includes(day)
+        ? prev.daysOfWeek.filter(d => d !== day)
+        : [...prev.daysOfWeek, day].sort();
+      return { ...prev, daysOfWeek: newDays };
+    });
+  };
+
+  const toggleGoalDay = (day: number) => {
+    setGoalDays(prev => {
+      const newDays = prev.includes(day)
+        ? prev.filter(d => d !== day)
+        : [...prev, day].sort();
+      return newDays;
+    });
+  };
+
+  const handleCompleteOnboarding = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onboardingGoal.title.trim() || onboardingGoal.daysOfWeek.length === 0 || !localUser.cohortId) return;
+
+    const firstGoal: Goal = {
+      goalId: Date.now().toString(),
+      userId: localUser.userId,
+      cohortId: localUser.cohortId,
+      title: onboardingGoal.title,
+      description: onboardingGoal.reflection,
+      category: 'Initial',
+      frequency: onboardingGoal.daysOfWeek.length,
+      daysOfWeek: onboardingGoal.daysOfWeek,
+      durationMinutes: onboardingGoal.duration,
+      reminderTime: onboardingGoal.reminderTime,
+      startDate: Date.now(),
+      endDate: Date.now() + (90 * 24 * 60 * 60 * 1000),
+      status: 'active',
+      createdAt: Date.now(),
+    };
+
+    const updatedUser: User = { ...localUser, onboardingCompleted: true };
+    StorageService.saveUser(updatedUser);
+    StorageService.addGoal(firstGoal);
+    setLocalUser(updatedUser);
+    setGoals([firstGoal]);
+  };
+
+  const handleEditGoal = (goal: Goal) => {
+    setEditingGoal(goal);
+    setGoalTitle(goal.title);
+    setGoalDays(goal.daysOfWeek);
+    setGoalDuration(goal.durationMinutes);
+    setGoalReminderTime(goal.reminderTime || '09:00');
+    setShowGoalForm(true);
   };
 
   const handleSaveGoal = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!goalTitle.trim()) return;
+    if (!goalTitle.trim() || goalDays.length === 0 || !localUser.cohortId) return;
     
     const goal: Goal = {
       goalId: editingGoal?.goalId || Date.now().toString(),
-      userId: user.userId,
+      userId: localUser.userId,
+      cohortId: localUser.cohortId,
       title: goalTitle,
-      description: '',
-      category: goalCategory,
-      frequency: goalFrequency,
+      description: editingGoal?.description || '',
+      category: editingGoal?.category || 'User',
+      frequency: goalDays.length,
+      daysOfWeek: goalDays,
       durationMinutes: goalDuration,
+      reminderTime: goalReminderTime,
       startDate: editingGoal?.startDate || Date.now(),
-      endDate: goalEndDate ? new Date(goalEndDate).getTime() : Date.now() + (30 * 24 * 60 * 60 * 1000),
+      endDate: editingGoal?.endDate || Date.now() + (90 * 24 * 60 * 60 * 1000),
       status: editingGoal?.status || 'active',
       createdAt: editingGoal?.createdAt || Date.now(),
     };
@@ -83,58 +201,62 @@ const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
       StorageService.addGoal(goal);
       setGoals([...goals, goal]);
     }
-    resetGoalForm();
+    setShowGoalForm(false);
+    setEditingGoal(null);
   };
 
-  const handleToggleStatus = (goal: Goal) => {
-    const nextStatus: GoalStatus = goal.status === 'active' ? 'paused' : 'active';
-    const updated = { ...goal, status: nextStatus };
-    StorageService.updateGoal(updated);
-    setGoals(goals.map(g => g.goalId === goal.goalId ? updated : g));
-  };
-
-  const handleCheckIn = async (e: React.FormEvent) => {
+  const handleIndividualCheckIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!checkInMood || !checkInReflection) return;
+    if (!focusedGoal || !localUser.cohortId) return;
 
     setIsSubmitting(true);
-    const goalLogs: GoalLog[] = (Object.entries(currentGoalLogs) as [string, number][])
-      .filter(([_, mins]) => mins > 0)
-      .map(([id, mins]) => ({ goalId: id, minutesSpent: mins }));
+    const dateStr = new Date().toISOString().split('T')[0];
+    const goalLogs: GoalLog[] = [{ goalId: focusedGoal.goalId, minutesSpent: checkInMins || focusedGoal.durationMinutes }];
 
     const aiResponse = await GeminiService.generateReflection(
-      checkInReflection, 
+      checkInReflection || "Honored this pillar today.", 
       checkInMood, 
-      goalLogs.map(l => l.goalId), 
-      goals.length
+      [focusedGoal.goalId], 
+      1
     );
 
     const checkIn: CheckIn = {
       checkInId: Date.now().toString(),
-      userId: user.userId,
-      date: new Date().toISOString().split('T')[0],
+      userId: localUser.userId,
+      cohortId: localUser.cohortId,
+      date: dateStr,
       mood: checkInMood,
-      reflection: checkInReflection,
+      reflection: checkInReflection || `Honored ${focusedGoal.title}.`,
       goalLogs: goalLogs,
       aiResponse
     };
 
     StorageService.saveCheckIn(checkIn);
     setCheckIns([checkIn, ...checkIns]);
-    setShowCheckInForm(false);
+    
+    const updatedNudges = { ...activeNudges };
+    delete updatedNudges[focusedGoal.goalId];
+    setActiveNudges(updatedNudges);
+
+    setFocusedGoal(null);
     setCheckInReflection('');
-    setCheckInMood('');
-    setCurrentGoalLogs({});
+    setCheckInMins(0);
     setIsSubmitting(false);
   };
 
-  const generateWeeklySummation = async (weekNum: number) => {
-    if (!cohort) return;
-    setIsEvaluating(true);
+  const loadCollectiveOracle = async () => {
+    if (!aggregates) return;
+    setIsOracleLoading(true);
+    const text = await GeminiService.generateCollectiveReflections(aggregates);
+    setCollectiveOracleText(text);
+    setIsOracleLoading(false);
+  };
 
+  const generateWeeklySummation = async (weekNum: number) => {
+    if (!cohort || !localUser.cohortId) return;
+    setIsEvaluating(true);
     const startOfWeek = new Date(cohort.startDate + (weekNum - 1) * 7 * 24 * 60 * 60 * 1000);
     const endOfWeek = new Date(startOfWeek.getTime() + 7 * 24 * 60 * 60 * 1000);
-    
     const weekCheckIns = checkIns.filter(ci => {
       const d = new Date(ci.date);
       return d >= startOfWeek && d < endOfWeek;
@@ -146,42 +268,23 @@ const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
           .filter(ci => ci.goalLogs.some(log => log.goalId === goal.goalId && log.minutesSpent > 0))
           .map(ci => ci.date)
       ).size;
-      
       return {
         goalId: goal.goalId,
         title: goal.title,
-        planned: goal.frequency,
+        planned: goal.daysOfWeek.length,
         honored: honoredDays,
-        consistency: Math.min(100, Math.round((honoredDays / goal.frequency) * 100))
+        consistency: Math.min(100, Math.round((honoredDays / goal.daysOfWeek.length) * 100))
       };
     });
 
-    const overallConsistency = goalStats.length > 0 
-      ? Math.round(goalStats.reduce((acc, curr) => acc + curr.consistency, 0) / goalStats.length)
-      : 0;
+    const overallConsistency = goalStats.length > 0 ? Math.round(goalStats.reduce((acc, curr) => acc + curr.consistency, 0) / goalStats.length) : 0;
+    const aiSummary = await GeminiService.generateWeeklySummary({ weekNumber: weekNum, goalStats, reflections: weekCheckIns.map(ci => ci.reflection), overallConsistency });
 
-    const aiSummary = await GeminiService.generateWeeklySummary({
-      weekNumber: weekNum,
-      goalStats,
-      reflections: weekCheckIns.map(ci => ci.reflection),
-      overallConsistency
-    });
-
-    const newEval: WeeklyEvaluation = {
-      evaluationId: Date.now().toString(),
-      userId: user.userId,
-      weekNumber: weekNum,
-      startDate: startOfWeek.toISOString().split('T')[0],
-      endDate: endOfWeek.toISOString().split('T')[0],
-      goalStats,
-      overallConsistency,
-      aiSummary,
-      createdAt: Date.now()
-    };
-
+    const newEval: WeeklyEvaluation = { evaluationId: Date.now().toString(), userId: localUser.userId, cohortId: localUser.cohortId, weekNumber: weekNum, startDate: startOfWeek.toISOString().split('T')[0], endDate: endOfWeek.toISOString().split('T')[0], goalStats, overallConsistency, aiSummary, createdAt: Date.now() };
     StorageService.saveEvaluation(newEval);
-    setEvaluations(StorageService.getEvaluations(user.userId).reverse());
+    setEvaluations(StorageService.getEvaluations(localUser.userId, localUser.cohortId).reverse());
     setIsEvaluating(false);
+    setActiveTab('summation');
   };
 
   const getCurrentWeek = () => {
@@ -199,343 +302,539 @@ const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
       d.setDate(today.getDate() - (currentDay - i));
       const dateStr = d.toISOString().split('T')[0];
       const hasEntry = checkIns.some(ci => ci.date === dateStr);
-      presence.push({ day: ['S','M','T','W','T','F','S'][i], active: hasEntry, isToday: i === currentDay });
+      presence.push({ day: DAYS[i].label, active: hasEntry, isToday: i === currentDay });
     }
     return presence;
   };
 
-  return (
-    <div className="space-y-12 animate-fade-in pb-20">
-      {/* 1. Header & Weekly Context */}
-      <section className="bg-white p-10 md:p-14 rounded-[3.5rem] shadow-2xl border-2 border-[#F4EBD0] relative overflow-hidden">
-        <div className="absolute top-0 right-0 w-64 h-64 bg-[#F4EBD0]/20 rounded-bl-full -z-0"></div>
-        <div className="relative z-10 flex flex-col md:flex-row justify-between items-start md:items-center gap-8">
-          <div>
-            <div className="flex items-center gap-4 mb-4">
-              <span className="px-4 py-1.5 bg-[#F4EBD0] text-[#C5A059] text-[10px] font-bold uppercase tracking-[0.3em] rounded-full border border-[#C5A059]/20">
-                Week {getCurrentWeek()} Journey
-              </span>
-            </div>
-            <h2 className="text-5xl font-serif text-[#4A4031] font-bold tracking-tight italic">
-              {cohort?.name || "The Silent Path"}
-            </h2>
-            <p className="mt-4 text-[#9A7B4F] text-lg font-serif italic max-w-xl opacity-80">
-              "Honoring the space between intention and action."
-            </p>
-          </div>
-          <div className="bg-[#FCF9F2] p-8 rounded-[2.5rem] border border-[#F4EBD0] shadow-inner min-w-[320px]">
-            <h4 className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.3em] mb-6 text-center">Luminous Presence</h4>
-            <div className="flex justify-between items-center gap-3">
-              {getWeeklyPresence().map((day, idx) => (
-                <div key={idx} className="flex flex-col items-center gap-3">
-                  <div className={`w-9 h-9 rounded-full border-2 transition-all duration-1000 flex items-center justify-center ${day.active ? 'gold-gradient border-transparent shadow-lg' : 'border-[#F4EBD0] bg-white'} ${day.isToday ? 'ring-4 ring-[#F4EBD0]' : ''}`}>
-                    {day.active && <div className="w-1.5 h-1.5 bg-white rounded-full animate-pulse"></div>}
-                  </div>
-                  <span className={`text-[9px] font-bold ${day.isToday ? 'text-[#C5A059]' : 'text-[#9A7B4F]/40'}`}>{day.day}</span>
+  const getGoalStatusForToday = (goalId: string) => {
+    const todayStr = new Date().toISOString().split('T')[0];
+    return checkIns.find(ci => ci.date === todayStr && ci.goalLogs.some(log => log.goalId === goalId && log.minutesSpent > 0));
+  };
+
+  const isGoalScheduledForToday = (goal: Goal) => {
+    const today = new Date().getDay();
+    return goal.daysOfWeek.includes(today);
+  };
+
+  if (!localUser.onboardingCompleted) {
+    return (
+      <div className="min-h-[70vh] flex items-center justify-center py-12 px-4 animate-fade-in">
+        <div className="w-full max-w-2xl bg-white p-12 md:p-20 rounded-[4rem] shadow-2xl border-2 border-[#F4EBD0] relative overflow-hidden">
+          <div className="absolute top-0 right-0 w-64 h-64 bg-[#F4EBD0]/20 rounded-bl-full -z-0"></div>
+          <div className="relative z-10">
+            {onboardingStep === 1 && (
+              <div className="text-center space-y-10 animate-fade-in">
+                <div className="w-24 h-24 bg-[#FCF9F2] rounded-[2rem] mx-auto flex items-center justify-center shadow-inner border border-[#F4EBD0]">
+                  <svg className="w-12 h-12 text-[#C5A059]" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"></path></svg>
                 </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Navigation Tabs */}
-      <div className="flex justify-center gap-12 border-b border-[#F4EBD0] pb-4">
-        <button 
-          onClick={() => setActiveTab('daily')}
-          className={`text-[10px] font-bold uppercase tracking-[0.4em] pb-2 transition-all ${activeTab === 'daily' ? 'text-[#C5A059] border-b-2 border-[#C5A059]' : 'text-[#9A7B4F] opacity-50'}`}
-        >
-          Daily Thread
-        </button>
-        <button 
-          onClick={() => setActiveTab('summation')}
-          className={`text-[10px] font-bold uppercase tracking-[0.4em] pb-2 transition-all ${activeTab === 'summation' ? 'text-[#C5A059] border-b-2 border-[#C5A059]' : 'text-[#9A7B4F] opacity-50'}`}
-        >
-          Weekly Summation
-        </button>
-      </div>
-
-      {activeTab === 'daily' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12">
-          {/* Pillars Management */}
-          <aside className="lg:col-span-4 space-y-8">
-            <div className="bg-white p-10 rounded-[3rem] shadow-xl border-2 border-[#F4EBD0]">
-              <div className="flex justify-between items-center mb-10">
-                 <h3 className="text-2xl font-serif text-[#4A4031] font-bold italic">The Pillars</h3>
-                 <button 
-                  onClick={() => setShowGoalForm(true)}
-                  className="w-10 h-10 rounded-full gold-gradient text-white flex items-center justify-center shadow-lg hover:scale-110 transition-all"
-                 >
-                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path></svg>
-                 </button>
+                <div className="space-y-4">
+                  <h2 className="text-4xl font-serif text-[#4A4031] font-bold italic">The First Intention</h2>
+                  <p className="text-[#9A7B4F] text-lg font-serif italic max-w-lg mx-auto leading-relaxed">
+                    "Before joining the collective journey, you must establish your first Pillar. What is the one movement you wish to honor in this season?"
+                  </p>
+                </div>
+                <button onClick={() => setOnboardingStep(2)} className="px-12 py-5 gold-gradient text-white rounded-full shadow-xl hover:scale-105 transition-all font-bold uppercase tracking-widest text-[11px]">Begin Setup</button>
               </div>
-
-              <div className="space-y-6 max-h-[60vh] overflow-y-auto pr-2 custom-scrollbar">
-                {goals.length === 0 && !showGoalForm && (
-                  <div className="py-12 text-center opacity-40">
-                     <p className="text-xs text-[#C5A059] italic px-4 font-serif">Awaiting your first intention...</p>
+            )}
+            {onboardingStep === 2 && (
+              <div className="space-y-10 animate-fade-in">
+                <div className="space-y-2">
+                   <h3 className="text-3xl font-serif text-[#4A4031] font-bold italic">Your Practice</h3>
+                   <p className="text-[10px] text-[#C5A059] uppercase tracking-[0.3em] font-bold">What will you work on?</p>
+                </div>
+                <div className="space-y-8">
+                  <div>
+                    <label className="block text-[10px] font-bold text-[#C5A059] uppercase tracking-widest mb-3">Goal Title</label>
+                    <input type="text" value={onboardingGoal.title} onChange={(e) => setOnboardingGoal({...onboardingGoal, title: e.target.value})} placeholder="e.g. Daily Reflection" className="w-full px-6 py-5 border-2 border-[#F4EBD0] bg-[#FCF9F2] rounded-3xl focus:border-[#C5A059] outline-none font-serif italic text-xl" />
                   </div>
-                )}
-
-                {showGoalForm && (
-                  <form onSubmit={handleSaveGoal} className="p-6 bg-[#FCF9F2] rounded-3xl border-2 border-[#C5A059]/20 space-y-6 animate-fade-in mb-8">
-                    <div>
-                      <label className="block text-[9px] font-bold text-[#C5A059] uppercase tracking-widest mb-2">Title</label>
-                      <input type="text" value={goalTitle} onChange={(e) => setGoalTitle(e.target.value)} className="w-full px-4 py-3 rounded-xl border-2 italic text-sm" placeholder="e.g. Daily Silence" required />
-                    </div>
-                    <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-[9px] font-bold text-[#C5A059] uppercase tracking-widest mb-2">Times/Week</label>
-                        <input type="number" min="1" max="7" value={goalFrequency} onChange={(e) => setGoalFrequency(parseInt(e.target.value))} className="w-full px-4 py-3 rounded-xl border-2 italic text-sm" />
-                      </div>
-                      <div>
-                        <label className="block text-[9px] font-bold text-[#C5A059] uppercase tracking-widest mb-2">Min/Session</label>
-                        <input type="number" step="5" value={goalDuration} onChange={(e) => setGoalDuration(parseInt(e.target.value))} className="w-full px-4 py-3 rounded-xl border-2 italic text-sm" />
-                      </div>
-                    </div>
-                    <div className="flex gap-2 pt-2">
-                      <button type="submit" className="flex-grow py-3 gold-gradient text-white text-[10px] font-bold uppercase rounded-xl tracking-widest shadow-md">Establish</button>
-                      <button type="button" onClick={resetGoalForm} className="px-4 py-3 bg-white text-[#9A7B4F] text-[10px] font-bold uppercase rounded-xl border-2">Cancel</button>
-                    </div>
-                  </form>
-                )}
-
-                {goals.map(goal => (
-                  <div key={goal.goalId} className={`group p-6 rounded-[2rem] border-2 transition-all ${goal.status === 'paused' ? 'bg-gray-50 border-dashed border-[#F4EBD0] opacity-60' : 'bg-white border-[#F4EBD0] hover:border-[#C5A059] hover:shadow-lg'}`}>
-                    <div className="flex justify-between items-start mb-4">
-                      <h4 className={`text-lg font-serif font-bold ${goal.status === 'paused' ? 'text-[#9A7B4F] italic' : 'text-[#4A4031]'}`}>{goal.title}</h4>
-                      <button onClick={() => handleToggleStatus(goal)} className="text-[#C5A059] hover:text-[#9A7B4F] opacity-0 group-hover:opacity-100 transition-opacity">
-                        {goal.status === 'active' ? (
-                          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
-                        ) : (
-                          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"></path></svg>
-                        )}
-                      </button>
-                    </div>
-                    <div className="flex items-center gap-4">
-                      <div className="flex items-center gap-1.5 px-3 py-1 bg-[#FCF9F2] rounded-full border border-[#F4EBD0]">
-                        <span className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest">{goal.frequency}x Week</span>
-                      </div>
-                      <div className="flex items-center gap-1.5 px-3 py-1 bg-[#FCF9F2] rounded-full border border-[#F4EBD0]">
-                        <span className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest">{goal.durationMinutes}m</span>
-                      </div>
-                    </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-[#C5A059] uppercase tracking-widest mb-3">Daily Invitation Time</label>
+                    <input type="time" value={onboardingGoal.reminderTime} onChange={(e) => setOnboardingGoal({...onboardingGoal, reminderTime: e.target.value})} className="w-full px-6 py-5 border-2 border-[#F4EBD0] bg-[#FCF9F2] rounded-3xl focus:border-[#C5A059] outline-none font-serif italic text-xl" />
                   </div>
-                ))}
+                </div>
+                <div className="flex gap-4">
+                  <button disabled={!onboardingGoal.title.trim()} onClick={() => setOnboardingStep(3)} className="flex-grow py-5 gold-gradient text-white rounded-2xl shadow-xl hover:scale-105 transition-all font-bold uppercase tracking-widest text-[10px] disabled:opacity-30">Next Movement</button>
+                </div>
               </div>
-            </div>
-          </aside>
-
-          {/* Reflection Stream & Check-In */}
-          <main className="lg:col-span-8 space-y-10">
-            {!showCheckInForm ? (
-              <button 
-                onClick={() => setShowCheckInForm(true)}
-                className="w-full bg-white p-12 rounded-[3.5rem] border-2 border-[#F4EBD0] shadow-xl hover:shadow-2xl transition-all text-left flex justify-between items-center group overflow-hidden"
-              >
-                <div>
-                  <div className="flex items-center gap-3 mb-4">
-                    <div className="w-1.5 h-6 gold-gradient rounded-full"></div>
-                    <span className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.4em]">Inscription</span>
-                  </div>
-                  <h2 className="text-4xl font-serif text-[#4A4031] mb-2 italic font-bold">Document Your Light</h2>
-                  <p className="text-[#9A7B4F] text-sm font-medium italic">What did you honor today?</p>
+            )}
+            {onboardingStep === 3 && (
+              <div className="space-y-10 animate-fade-in">
+                <div className="space-y-2">
+                   <h3 className="text-3xl font-serif text-[#4A4031] font-bold italic">The Rhythm</h3>
+                   <p className="text-[10px] text-[#C5A059] uppercase tracking-[0.3em] font-bold">Defining the pace</p>
                 </div>
-                <div className="w-20 h-20 rounded-[1.5rem] gold-gradient text-white flex items-center justify-center group-hover:scale-105 transition-all shadow-xl ring-8 ring-[#F4EBD0]">
-                  <svg className="w-10 h-10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
-                </div>
-              </button>
-            ) : (
-              <div className="bg-white p-12 rounded-[3.5rem] shadow-2xl border-2 border-[#C5A059]/20 animate-fade-in">
-                <div className="flex justify-between items-center mb-10">
-                  <h2 className="text-3xl font-serif text-[#4A4031] font-bold italic">The Daily Inscription</h2>
-                  <button onClick={() => setShowCheckInForm(false)} className="text-[#C5A059]">
-                    <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-                  </button>
-                </div>
-                
-                <form onSubmit={handleCheckIn} className="space-y-12">
+                <div className="space-y-12">
                   <div className="space-y-6">
-                    <label className="block text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.3em] pl-1">What was the quality of your spirit?</label>
-                    <div className="flex flex-wrap gap-4">
-                      {MOODS.map(m => (
-                        <button
-                          key={m.label}
-                          type="button"
-                          onClick={() => setCheckInMood(m.label)}
-                          className={`flex items-center gap-3 px-6 py-4 rounded-2xl border-2 transition-all ${checkInMood === m.label ? 'gold-gradient text-white border-transparent shadow-lg scale-105' : 'border-[#F4EBD0] bg-[#FCF9F2] text-[#9A7B4F]'}`}
+                    <label className="block text-[10px] font-bold text-[#C5A059] uppercase tracking-widest">Select Days</label>
+                    <div className="flex justify-between items-center gap-2">
+                      {DAYS.map((day) => (
+                        <button 
+                          key={day.value}
+                          onClick={() => toggleOnboardingDay(day.value)}
+                          className={`w-12 h-12 rounded-full border-2 transition-all font-bold text-[10px] flex items-center justify-center ${onboardingGoal.daysOfWeek.includes(day.value) ? 'gold-gradient text-white border-transparent shadow-lg' : 'border-[#F4EBD0] text-[#9A7B4F] hover:border-[#C5A059]/40'}`}
                         >
-                          <span className="text-2xl">{m.emoji}</span>
-                          <span className="text-[10px] font-bold uppercase tracking-widest">{m.label}</span>
+                          {day.label}
                         </button>
                       ))}
                     </div>
                   </div>
 
-                  <div className="space-y-6">
-                    <label className="block text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.3em] pl-1">Which pillars were honored today?</label>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                      {goals.filter(g => g.status === 'active').map(g => (
-                        <div key={g.goalId} className={`p-6 rounded-3xl border-2 transition-all ${(currentGoalLogs[g.goalId] || 0) > 0 ? 'border-[#C5A059] bg-[#FCF9F2]' : 'border-[#F4EBD0] bg-white'}`}>
-                          <div className="flex justify-between items-center mb-4">
-                            <span className="text-sm font-serif font-bold text-[#4A4031]">{g.title}</span>
-                            <span className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest">Planned: {g.durationMinutes}m</span>
-                          </div>
-                          <div className="flex items-center gap-4">
-                            <input 
-                              type="range" 
-                              min="0" 
-                              max={Math.max(g.durationMinutes * 2, 60)} 
-                              step="5"
-                              value={currentGoalLogs[g.goalId] || 0}
-                              onChange={(e) => setCurrentGoalLogs({...currentGoalLogs, [g.goalId]: parseInt(e.target.value)})}
-                              className="flex-grow h-2 bg-[#F4EBD0] rounded-lg appearance-none cursor-pointer accent-[#C5A059]"
-                            />
-                            <span className="w-12 text-center text-xs font-bold text-[#9A7B4F]">{currentGoalLogs[g.goalId] || 0}m</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-6">
-                    <label className="block text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.3em] pl-1">Reflect upon your movement</label>
-                    <textarea 
-                      value={checkInReflection}
-                      onChange={(e) => setCheckInReflection(e.target.value)}
-                      placeholder="Where did you find presence? What felt true today?"
-                      className="w-full h-40 p-8 border-2 border-[#F4EBD0] bg-[#FCF9F2] rounded-3xl text-lg italic leading-relaxed focus:bg-white focus:border-[#C5A059] outline-none"
-                      required
-                    />
-                  </div>
-
-                  <button 
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="w-full py-6 gold-gradient text-white rounded-3xl shadow-xl font-bold uppercase tracking-[0.4em] text-xs disabled:opacity-50"
-                  >
-                    {isSubmitting ? 'Weaving...' : 'Seal Inscription'}
-                  </button>
-                </form>
+                   <div className="space-y-6">
+                      <div className="flex justify-between items-center">
+                        <label className="block text-[10px] font-bold text-[#C5A059] uppercase tracking-widest">Minutes per session</label>
+                        <span className="text-2xl font-serif font-bold text-[#4A4031]">{onboardingGoal.duration}m</span>
+                      </div>
+                      <input type="range" min="5" max="180" step="5" value={onboardingGoal.duration} onChange={(e) => setOnboardingGoal({...onboardingGoal, duration: parseInt(e.target.value)})} className="w-full h-2 bg-[#F4EBD0] rounded-lg appearance-none cursor-pointer accent-[#C5A059]" />
+                   </div>
+                </div>
+                <div className="flex gap-4 pt-6">
+                  <button onClick={() => setOnboardingStep(2)} className="px-8 py-5 bg-[#FCF9F2] text-[#9A7B4F] border-2 border-[#F4EBD0] rounded-2xl font-bold uppercase tracking-widest text-[10px]">Back</button>
+                  <button disabled={onboardingGoal.daysOfWeek.length === 0} onClick={() => setOnboardingStep(4)} className="flex-grow py-5 gold-gradient text-white rounded-2xl shadow-xl hover:scale-105 transition-all font-bold uppercase tracking-widest text-[10px] disabled:opacity-30">Finalize Pattern</button>
+                </div>
               </div>
             )}
+            {onboardingStep === 4 && (
+              <div className="space-y-12 animate-fade-in text-center">
+                <div className="space-y-4">
+                  <h3 className="text-4xl font-serif text-[#4A4031] font-bold italic">The Seal</h3>
+                  <p className="text-[#9A7B4F] text-lg font-serif italic max-w-lg mx-auto leading-relaxed">"This pattern will be your anchor for the season ahead."</p>
+                </div>
+                <div className="bg-[#FCF9F2] p-10 rounded-[3rem] border-2 border-[#C5A059]/20 shadow-inner inline-block w-full text-left">
+                   <h4 className="text-2xl font-serif text-[#4A4031] font-bold mb-4">"{onboardingGoal.title}"</h4>
+                   <p className="text-[10px] text-[#C5A059] font-bold uppercase tracking-[0.4em] mb-4">
+                     Days: {onboardingGoal.daysOfWeek.map(d => DAYS[d].full).join(', ')}
+                   </p>
+                   <p className="text-[10px] text-[#C5A059] font-bold uppercase tracking-[0.4em]">Daily Invitation: {onboardingGoal.reminderTime}</p>
+                </div>
+                <button onClick={handleCompleteOnboarding} className="w-full py-6 gold-gradient text-white rounded-[2rem] shadow-xl hover:scale-105 transition-all font-bold uppercase tracking-[0.5em] text-[12px]">Seal My Intent</button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-            {/* Archive View */}
-            <div className="space-y-8">
-              <h3 className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.5em] pl-4 border-l-4 border-[#C5A059]">The Thread of Presence</h3>
-              {checkIns.map(ci => (
-                <div key={ci.checkInId} className="bg-white p-10 rounded-[3rem] shadow-lg border border-[#F4EBD0]">
-                  <div className="flex flex-col md:flex-row gap-8 items-start">
-                    <div className="flex flex-col items-center gap-2 min-w-[70px]">
-                      <div className="w-16 h-16 bg-[#FCF9F2] rounded-2xl border-2 border-[#F4EBD0] flex items-center justify-center text-3xl">
-                        {MOODS.find(m => m.label === ci.mood)?.emoji || '✨'}
-                      </div>
-                      <span className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest">{ci.mood}</span>
-                    </div>
-                    <div className="flex-grow space-y-6">
-                      <div className="flex justify-between items-center">
-                         <span className="text-xs font-bold text-[#9A7B4F] uppercase tracking-widest">{new Date(ci.date).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</span>
-                      </div>
-                      <p className="text-xl text-[#4A4031] leading-relaxed italic font-serif">"{ci.reflection}"</p>
-                      {ci.goalLogs.length > 0 && (
-                        <div className="flex flex-wrap gap-2">
-                          {ci.goalLogs.map(log => {
-                            const g = goals.find(x => x.goalId === log.goalId);
-                            return g ? (
-                              <span key={log.goalId} className="px-4 py-1.5 bg-[#F4EBD0]/30 text-[#C5A059] text-[9px] font-bold uppercase tracking-widest rounded-full border border-[#C5A059]/10">
-                                {g.title}: {log.minutesSpent}m
-                              </span>
-                            ) : null;
-                          })}
-                        </div>
-                      )}
-                      {ci.aiResponse && (
-                        <div className="p-6 bg-[#FCF9F2] rounded-3xl border-l-8 border-[#C5A059] italic text-sm text-[#9A7B4F] font-medium leading-relaxed">
-                          {ci.aiResponse}
-                        </div>
-                      )}
-                    </div>
+  return (
+    <div className="space-y-12 animate-fade-in pb-24 relative min-h-[80vh]">
+      {/* Primary Sanctuary Switcher */}
+      <div className="flex justify-center sticky top-4 z-50">
+        <div className="bg-white/80 backdrop-blur-xl p-2 rounded-[2rem] border-2 border-[#F4EBD0] shadow-2xl flex items-center gap-3">
+          <button 
+            onClick={() => setActiveArea('personal')} 
+            className={`flex items-center gap-3 px-8 py-4 rounded-[1.5rem] transition-all duration-500 group ${activeArea === 'personal' ? 'gold-gradient text-white shadow-lg' : 'text-[#9A7B4F] hover:bg-[#FCF9F2]'}`}
+          >
+            <svg className={`w-5 h-5 transition-transform duration-500 ${activeArea === 'personal' ? 'scale-110' : 'group-hover:rotate-12'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+            </svg>
+            <span className="text-[10px] font-bold uppercase tracking-[0.3em]">The Personal Garden</span>
+          </button>
+          
+          <div className="w-px h-8 bg-[#F4EBD0]"></div>
+
+          <button 
+            onClick={() => setActiveArea('collective')} 
+            className={`flex items-center gap-3 px-8 py-4 rounded-[1.5rem] transition-all duration-500 group ${activeArea === 'collective' ? 'gold-gradient text-white shadow-lg' : 'text-[#9A7B4F] hover:bg-[#FCF9F2]'}`}
+          >
+            <svg className={`w-5 h-5 transition-transform duration-500 ${activeArea === 'collective' ? 'scale-110' : 'group-hover:rotate-12'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z" />
+            </svg>
+            <span className="text-[10px] font-bold uppercase tracking-[0.3em]">The Collective Mirror</span>
+          </button>
+        </div>
+      </div>
+
+      {activeArea === 'collective' ? (
+        <div className="space-y-16 animate-fade-in py-10">
+          <section className="bg-white p-12 md:p-20 rounded-[4rem] shadow-2xl border-2 border-[#C5A059]/10 relative overflow-hidden text-center">
+            <div className="absolute top-0 left-0 w-full h-2 gold-gradient"></div>
+            <h2 className="text-6xl font-serif text-[#4A4031] font-bold italic mb-8">Collective Pulse</h2>
+            <p className="text-[#9A7B4F] text-xl font-serif italic leading-relaxed opacity-80 mb-16 max-w-2xl mx-auto">
+              "When we honor our individual pillars, the shared architecture of the cohort strengthens."
+            </p>
+            
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-20 items-center">
+              <div className="flex flex-col items-center">
+                <div className="relative w-72 h-72 flex items-center justify-center">
+                  <svg className="w-full h-full transform -rotate-90">
+                    <circle cx="144" cy="144" r="120" fill="none" stroke="#F4EBD0" strokeWidth="16" />
+                    <circle 
+                      cx="144" cy="144" r="120" fill="none" stroke="url(#goldGradient)" 
+                      strokeWidth="16" strokeDasharray={2 * Math.PI * 120} 
+                      strokeDashoffset={2 * Math.PI * 120 * (1 - (aggregates?.averageIntegrity || 0) / 100)} 
+                      strokeLinecap="round" 
+                      className="transition-all duration-[2000ms] ease-out" 
+                    />
+                  </svg>
+                  <div className="absolute flex flex-col items-center">
+                    <span className="text-6xl font-serif font-bold text-[#4A4031]">{aggregates?.averageIntegrity || 0}%</span>
+                    <span className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.4em] mt-2">Shared Integrity</span>
                   </div>
                 </div>
-              ))}
+              </div>
+
+              <div className="text-left space-y-12">
+                <div className="p-10 bg-[#FCF9F2] rounded-[3.5rem] border-l-8 border-[#C5A059] shadow-inner relative group">
+                  <div className="absolute top-4 right-8 opacity-10 group-hover:opacity-20 transition-opacity"><svg className="w-16 h-16" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg></div>
+                  <span className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.5em] mb-6 inline-block">The Oracle's Echo</span>
+                  {isOracleLoading ? (
+                    <div className="space-y-3 animate-pulse">
+                      <div className="h-4 bg-[#F4EBD0] w-full rounded"></div>
+                      <div className="h-4 bg-[#F4EBD0] w-5/6 rounded"></div>
+                      <div className="h-4 bg-[#F4EBD0] w-4/6 rounded"></div>
+                    </div>
+                  ) : (
+                    <p className="text-2xl text-[#4A4031] leading-relaxed italic font-medium font-serif">"{collectiveOracleText || "The threads of our shared journey are still being woven."}"</p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-6">
+                  <div className="p-8 bg-white rounded-[2.5rem] border-2 border-[#F4EBD0] text-center">
+                    <p className="text-3xl font-serif font-bold text-[#4A4031] mb-1">{aggregates?.totalMinutes || 0}</p>
+                    <p className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest">Shared Minutes</p>
+                  </div>
+                  <div className="p-8 bg-white rounded-[2.5rem] border-2 border-[#F4EBD0] text-center">
+                    <p className="text-3xl font-serif font-bold text-[#4A4031] mb-1">{aggregates?.activeMembersCount || 0}</p>
+                    <p className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest">Seekers Present</p>
+                  </div>
+                </div>
+              </div>
             </div>
-          </main>
+          </section>
         </div>
       ) : (
-        /* Weekly Summation View */
-        <div className="max-w-4xl mx-auto space-y-12 animate-fade-in">
-          <div className="bg-white p-10 md:p-14 rounded-[3.5rem] shadow-2xl border-2 border-[#F4EBD0] text-center relative overflow-hidden">
-             <div className="absolute top-0 left-0 w-32 h-32 bg-[#F4EBD0]/20 rounded-br-full"></div>
-             <h3 className="text-3xl font-serif text-[#4A4031] font-bold italic mb-4">The Weekly Summation</h3>
-             <p className="text-[#9A7B4F] text-sm italic max-w-lg mx-auto mb-10">
-               "Evaluating our movement allows us to calibrate our intent for the season ahead."
-             </p>
-             
-             <button 
-                onClick={() => generateWeeklySummation(getCurrentWeek())}
-                disabled={isEvaluating}
-                className="px-10 py-5 gold-gradient text-white rounded-full shadow-xl font-bold uppercase tracking-[0.4em] text-xs hover:scale-105 transition-all disabled:opacity-50"
-             >
-               {isEvaluating ? 'Gathering Threads...' : `Evaluate Week ${getCurrentWeek()}`}
-             </button>
+        <div className="space-y-16 animate-fade-in relative">
+          {/* Subtle Private Watermark */}
+          <div className="absolute -top-10 -right-10 opacity-[0.03] pointer-events-none select-none overflow-hidden">
+            <span className="text-[25rem] font-serif italic text-[#C5A059] whitespace-nowrap">Sanctuary</span>
           </div>
 
-          <div className="space-y-10">
-            {evaluations.length === 0 && !isEvaluating && (
-              <div className="py-20 text-center opacity-40 border-4 border-dashed border-[#F4EBD0] rounded-[3rem]">
-                <p className="text-[#C5A059] italic text-xl font-serif">No summations have been generated for this journey yet.</p>
+          <section className="bg-white p-12 md:p-16 rounded-[4.5rem] shadow-2xl border-2 border-[#F4EBD0] relative overflow-hidden">
+            <div className="relative z-10 flex flex-col xl:flex-row justify-between items-start xl:items-center gap-16">
+              <div className="space-y-6">
+                <h2 className="text-6xl font-serif text-[#4A4031] font-bold tracking-tight italic">Private Garden</h2>
+                <p className="text-[#9A7B4F] text-xl font-serif italic max-w-xl opacity-80 leading-relaxed">
+                  "This space is strictly for you. No Steward, cohort member, or observer can view these reflections."
+                </p>
               </div>
-            )}
-
-            {evaluations.map(ev => (
-              <div key={ev.evaluationId} className="bg-white p-12 rounded-[3.5rem] shadow-xl border-2 border-[#F4EBD0] transition-all hover:shadow-2xl">
-                <div className="flex flex-col md:flex-row justify-between items-start gap-10 mb-10">
-                  <div className="space-y-4">
-                    <div className="flex items-center gap-4">
-                      <span className="px-4 py-1.5 bg-[#FCF9F2] text-[#C5A059] text-[9px] font-bold uppercase tracking-[0.3em] rounded-full border border-[#F4EBD0]">
-                        Week {ev.weekNumber}
-                      </span>
-                      <span className="text-[9px] text-[#9A7B4F] font-bold uppercase tracking-widest">{ev.startDate} — {ev.endDate}</span>
-                    </div>
-                    <h4 className="text-3xl font-serif text-[#4A4031] font-bold italic">Integrity Overview: {ev.overallConsistency}%</h4>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-12">
-                  {ev.goalStats.map(stat => (
-                    <div key={stat.goalId} className="p-6 bg-[#FCF9F2] rounded-3xl border border-[#F4EBD0] group">
-                      <div className="flex justify-between items-start mb-4">
-                        <h5 className="text-sm font-bold text-[#4A4031]">{stat.title}</h5>
-                        <span className="text-[10px] font-bold text-[#C5A059]">{stat.consistency}%</span>
+              
+              <div className="bg-[#FCF9F2] p-10 rounded-[3rem] border-2 border-[#F4EBD0] shadow-inner min-w-[380px] text-center">
+                <h4 className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.4em] mb-8">Seven Day Presence</h4>
+                <div className="flex justify-between items-center gap-5">
+                  {getWeeklyPresence().map((day, idx) => (
+                    <div key={idx} className="flex flex-col items-center gap-4">
+                      <div className={`w-12 h-12 rounded-full border-2 transition-all duration-1000 flex items-center justify-center ${day.active ? 'gold-gradient border-transparent shadow-xl scale-110' : 'border-[#F4EBD0] bg-white'} ${day.isToday ? 'ring-8 ring-[#F4EBD0]/50' : ''}`}>
+                        {day.active && <div className="w-2.5 h-2.5 bg-white rounded-full animate-pulse"></div>}
                       </div>
-                      <div className="flex items-center justify-between text-[9px] text-[#9A7B4F] font-bold uppercase tracking-widest">
-                        <span>Planned: {stat.planned}</span>
-                        <span className="text-[#C5A059]">Honored: {stat.honored}</span>
-                      </div>
-                      <div className="mt-4 h-1.5 w-full bg-white rounded-full overflow-hidden border border-[#F4EBD0]">
-                        <div 
-                          className="h-full gold-gradient transition-all duration-1000"
-                          style={{ width: `${stat.consistency}%` }}
-                        ></div>
-                      </div>
+                      <span className={`text-[10px] font-bold ${day.isToday ? 'text-[#C5A059]' : 'text-[#9A7B4F]/40'}`}>{day.day}</span>
                     </div>
                   ))}
                 </div>
-
-                <div className="bg-[#FCF9F2] p-8 md:p-10 rounded-[3rem] border-l-8 border-[#C5A059] shadow-inner relative overflow-hidden">
-                  <div className="absolute top-4 right-6 opacity-5">
-                    <svg className="w-16 h-16" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg>
-                  </div>
-                  <h5 className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.4em] mb-6">The Oracle's Summation</h5>
-                  <p className="text-lg text-[#4A4031] leading-relaxed italic font-medium relative z-10">
-                    "{ev.aiSummary}"
-                  </p>
-                </div>
               </div>
-            ))}
+            </div>
+          </section>
+
+          {/* Internal Dashboard Tabs */}
+          <div className="flex justify-center gap-20 border-b-2 border-[#F4EBD0] pb-6">
+            <button 
+              onClick={() => setActiveTab('daily')} 
+              className={`group flex items-center gap-3 text-[11px] font-bold uppercase tracking-[0.5em] pb-2 transition-all relative ${activeTab === 'daily' ? 'text-[#C5A059]' : 'text-[#9A7B4F] opacity-50'}`}
+            >
+              <svg className={`w-4 h-4 transition-transform ${activeTab === 'daily' ? 'scale-110' : 'group-hover:translate-y-[-2px]'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 3v1m0 16v1m9-9h-1M4 9H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" /></svg>
+              The Garden Rhythm
+              {activeTab === 'daily' && <div className="absolute bottom-[-8px] left-0 w-full h-1 gold-gradient rounded-full"></div>}
+            </button>
+            <button 
+              onClick={() => setActiveTab('summation')} 
+              className={`group flex items-center gap-3 text-[11px] font-bold uppercase tracking-[0.5em] pb-2 transition-all relative ${activeTab === 'summation' ? 'text-[#C5A059]' : 'text-[#9A7B4F] opacity-50'}`}
+            >
+              <svg className={`w-4 h-4 transition-transform ${activeTab === 'summation' ? 'scale-110' : 'group-hover:translate-y-[-2px]'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg>
+              Library of Mirrors
+              {activeTab === 'summation' && <div className="absolute bottom-[-8px] left-0 w-full h-1 gold-gradient rounded-full"></div>}
+            </button>
+          </div>
+
+          {activeTab === 'daily' ? (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-16">
+              <aside className="lg:col-span-4 space-y-10">
+                <div className="bg-white p-12 rounded-[3.5rem] shadow-xl border-2 border-[#F4EBD0]">
+                  <div className="flex justify-between items-center mb-12">
+                    <h3 className="text-3xl font-serif text-[#4A4031] font-bold italic">The Pillars</h3>
+                    <button 
+                      onClick={() => {
+                        setEditingGoal(null);
+                        setGoalTitle('');
+                        setGoalDays([1, 2, 3, 4, 5]);
+                        setGoalDuration(30);
+                        setShowGoalForm(true);
+                      }} 
+                      className="w-12 h-12 rounded-2xl gold-gradient text-white flex items-center justify-center shadow-xl hover:rotate-90 hover:scale-110 transition-all duration-500"
+                    >
+                      <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path></svg>
+                    </button>
+                  </div>
+                  
+                  <div className="space-y-6 max-h-[60vh] overflow-y-auto pr-4 custom-scrollbar">
+                    {showGoalForm && (
+                      <form onSubmit={handleSaveGoal} className="p-8 bg-[#FCF9F2] rounded-[2.5rem] border-2 border-[#C5A059]/30 space-y-6 animate-fade-in mb-10 shadow-inner">
+                        <div className="space-y-2">
+                          <label className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest pl-1">Title of Intent</label>
+                          <input type="text" value={goalTitle} onChange={(e) => setGoalTitle(e.target.value)} className="w-full px-5 py-4 rounded-2xl border-2 border-[#F4EBD0] italic text-sm outline-none focus:border-[#C5A059]" placeholder="e.g. Morning Prayer" required />
+                        </div>
+                        
+                        <div className="space-y-4">
+                          <label className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest pl-1">Weekly Rhythm</label>
+                          <div className="flex justify-between items-center gap-1">
+                            {DAYS.map((day) => (
+                              <button 
+                                key={day.value}
+                                type="button"
+                                onClick={() => toggleGoalDay(day.value)}
+                                className={`w-8 h-8 rounded-full border-2 transition-all text-[8px] font-bold flex items-center justify-center ${goalDays.includes(day.value) ? 'gold-gradient text-white border-transparent shadow-md' : 'border-[#F4EBD0] text-[#9A7B4F]'}`}
+                              >
+                                {day.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-4">
+                          <div className="space-y-2">
+                            <label className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest pl-1">Minutes</label>
+                            <input type="number" step="5" value={goalDuration} onChange={(e) => setGoalDuration(parseInt(e.target.value))} className="w-full px-5 py-4 rounded-2xl border-2 border-[#F4EBD0] text-sm" />
+                          </div>
+                          <div className="space-y-2">
+                            <label className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest pl-1">Nudge Time</label>
+                            <input type="time" value={goalReminderTime} onChange={(e) => setGoalReminderTime(e.target.value)} className="w-full px-5 py-4 rounded-2xl border-2 border-[#F4EBD0] text-sm" />
+                          </div>
+                        </div>
+                        <div className="flex gap-2">
+                          <button type="button" onClick={() => setShowGoalForm(false)} className="flex-1 py-4 bg-white text-[#9A7B4F] border-2 border-[#F4EBD0] text-[10px] font-bold uppercase rounded-2xl tracking-[0.2em]">Cancel</button>
+                          <button type="submit" className="flex-[2] py-4 gold-gradient text-white text-[10px] font-bold uppercase rounded-2xl tracking-[0.3em] shadow-lg">Confirm Pillar</button>
+                        </div>
+                      </form>
+                    )}
+                    
+                    {goals.map(goal => (
+                      <div 
+                        key={goal.goalId} 
+                        onClick={() => handleEditGoal(goal)}
+                        className="group p-8 rounded-[2.5rem] border-2 transition-all duration-500 relative overflow-hidden bg-white border-[#F4EBD0] hover:border-[#C5A059] hover:shadow-lg cursor-pointer"
+                      >
+                        <div className="flex justify-between items-start mb-4">
+                          <h4 className="text-xl font-serif font-bold text-[#4A4031]">{goal.title}</h4>
+                        </div>
+                        <div className="flex flex-wrap gap-1 mb-2">
+                          {DAYS.map(day => (
+                            <span 
+                              key={day.value} 
+                              className={`text-[8px] font-bold w-6 h-6 flex items-center justify-center rounded-full border ${goal.daysOfWeek.includes(day.value) ? 'bg-[#FCF9F2] text-[#C5A059] border-[#C5A059]/40' : 'text-[#9A7B4F]/30 border-transparent'}`}
+                            >
+                              {day.label}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-4">
+                          <span className="text-[9px] font-bold text-[#C5A059] uppercase tracking-widest bg-[#FCF9F2] px-3 py-1 rounded-full border border-[#F4EBD0]">{goal.daysOfWeek.length} Invitations Weekly</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="mt-12 p-10 bg-[#FCF9F2] rounded-[3rem] border-2 border-dashed border-[#F4EBD0] text-center group hover:border-[#C5A059]/50 transition-colors">
+                    <p className="text-[10px] text-[#9A7B4F] font-bold uppercase tracking-[0.3em] mb-6 leading-relaxed">Is the week's movement <br/> complete?</p>
+                    <button 
+                      onClick={() => generateWeeklySummation(getCurrentWeek())} 
+                      disabled={isEvaluating} 
+                      className="px-10 py-4 gold-gradient text-white rounded-full text-[10px] font-bold uppercase tracking-[0.4em] shadow-xl disabled:opacity-50 hover:scale-105 transition-all"
+                    >
+                      {isEvaluating ? 'Gathering...' : 'Gather Threads'}
+                    </button>
+                  </div>
+                </div>
+              </aside>
+
+              <main className="lg:col-span-8 space-y-12">
+                <div className="bg-white p-12 md:p-16 rounded-[4rem] border-2 border-[#F4EBD0] shadow-2xl relative">
+                  <div className="flex items-center justify-between mb-12">
+                    <div className="flex items-center gap-5">
+                      <div className="w-2 h-8 gold-gradient rounded-full"></div>
+                      <h3 className="text-3xl font-serif text-[#4A4031] font-bold italic">Today's Presence</h3>
+                    </div>
+                    <span className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.4em]">{DAYS[new Date().getDay()].full}</span>
+                  </div>
+                  
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                    {goals.filter(g => g.status === 'active' && isGoalScheduledForToday(g)).map(goal => {
+                      const todayCheckIn = getGoalStatusForToday(goal.goalId);
+                      return (
+                        <div key={goal.goalId} className={`p-10 rounded-[3rem] border-2 transition-all duration-1000 relative overflow-hidden group ${todayCheckIn ? 'border-[#C5A059] bg-[#FCF9F2] shadow-inner' : 'border-[#F4EBD0] bg-white hover:border-[#C5A059]/30'}`}>
+                          <div className="flex justify-between items-start mb-8">
+                            <h4 className="text-2xl font-serif font-bold text-[#4A4031] italic group-hover:text-[#C5A059] transition-colors">{goal.title}</h4>
+                            {todayCheckIn && (
+                              <div className="w-10 h-10 gold-gradient rounded-full flex items-center justify-center text-white shadow-lg animate-fade-in">
+                                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"/></svg>
+                              </div>
+                            )}
+                          </div>
+                          
+                          {todayCheckIn ? (
+                            <div className="space-y-4">
+                              <p className="text-sm text-[#9A7B4F] font-serif italic leading-relaxed line-clamp-3">"{todayCheckIn.reflection}"</p>
+                              <div className="pt-4 border-t border-[#F4EBD0] flex justify-between items-center">
+                                <span className="text-[8px] font-bold text-[#C5A059] uppercase tracking-widest">{todayCheckIn.mood} Quality</span>
+                                <span className="text-[8px] font-bold text-[#C5A059] uppercase tracking-widest">Honored</span>
+                              </div>
+                            </div>
+                          ) : (
+                            <button 
+                              onClick={() => { setFocusedGoal(goal); setCheckInMins(goal.durationMinutes); }} 
+                              className="w-full py-4 bg-white text-[#C5A059] border-2 border-[#F4EBD0] rounded-2xl text-[10px] font-bold uppercase tracking-[0.4em] hover:border-[#C5A059] hover:bg-[#FCF9F2] transition-all"
+                            >
+                              Step Inside
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {goals.filter(g => g.status === 'active' && isGoalScheduledForToday(g)).length === 0 && (
+                      <div className="col-span-full py-16 text-center">
+                         <p className="text-lg text-[#9A7B4F] italic font-serif">"There are no scheduled movements for today. A time for rest is also a time for growth."</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </main>
+            </div>
+          ) : (
+            <div className="max-w-5xl mx-auto space-y-16 animate-fade-in relative z-10 pb-20">
+              <div className="bg-white p-12 rounded-[4rem] border-2 border-[#F4EBD0] shadow-2xl text-center relative">
+                <div className="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-1 gold-gradient"></div>
+                <h3 className="text-4xl font-serif text-[#4A4031] font-bold italic mb-6">Library of Mirrors</h3>
+                <p className="text-[#9A7B4F] text-lg italic max-w-xl mx-auto opacity-70 leading-relaxed">
+                  "Each summation is a point of reflection in your eternal garden. Revisit them to find patterns in your seasons."
+                </p>
+              </div>
+
+              {evaluations.length === 0 && (
+                <div className="py-32 text-center opacity-30 border-4 border-dashed border-[#F4EBD0] rounded-[5rem] bg-white/40">
+                  <svg className="w-20 h-20 mx-auto text-[#C5A059] mb-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg>
+                  <p className="text-[#C5A059] italic text-3xl font-serif">Your threads have not yet been gathered.</p>
+                </div>
+              )}
+
+              <div className="space-y-20">
+                {evaluations.map(ev => (
+                  <div key={ev.evaluationId} className="bg-white p-12 md:p-20 rounded-[5rem] shadow-2xl border-2 border-[#F4EBD0] transition-all hover:border-[#C5A059]/40 relative overflow-hidden group">
+                    <div className="absolute top-0 right-0 w-48 h-48 bg-[#F4EBD0]/10 rounded-bl-[10rem] transition-all duration-1000 group-hover:scale-110"></div>
+                    
+                    <div className="flex flex-col lg:flex-row justify-between items-start gap-20 mb-20">
+                      <div className="space-y-10 max-w-xl">
+                        <div className="flex items-center gap-6">
+                          <span className="px-6 py-2.5 bg-[#FCF9F2] text-[#C5A059] text-[10px] font-bold uppercase tracking-[0.5em] rounded-full border-2 border-[#F4EBD0]">Week {ev.weekNumber} Reflection</span>
+                        </div>
+                        <h4 className="text-5xl font-serif text-[#4A4031] font-bold italic leading-tight">Your Seasonal integrity</h4>
+                        <div className="flex items-center gap-10">
+                           <div className="relative w-32 h-32">
+                             <svg className="w-full h-full transform -rotate-90">
+                               <circle cx="64" cy="64" r="56" fill="none" stroke="#F4EBD0" strokeWidth="10" />
+                               <circle 
+                                 cx="64" cy="64" r="56" fill="none" stroke="url(#goldGradient)" 
+                                 strokeWidth="10" strokeDasharray={2 * Math.PI * 56} 
+                                 strokeDashoffset={2 * Math.PI * 56 * (1 - ev.overallConsistency / 100)} 
+                                 strokeLinecap="round" 
+                               />
+                             </svg>
+                             <div className="absolute inset-0 flex items-center justify-center text-3xl font-serif font-bold text-[#4A4031]">{ev.overallConsistency}%</div>
+                           </div>
+                           <p className="text-[11px] text-[#9A7B4F] uppercase tracking-[0.2em] font-bold leading-relaxed">
+                             Consistency Pulse <br/> based on shared intent
+                           </p>
+                        </div>
+                      </div>
+
+                      <div className="flex-grow grid grid-cols-1 md:grid-cols-2 gap-8 w-full">
+                        {ev.goalStats.map(stat => (
+                          <div key={stat.goalId} className="p-10 bg-[#FCF9F2] rounded-[3.5rem] border-2 border-[#F4EBD0] relative overflow-hidden group/card shadow-inner">
+                            <h5 className="text-xl font-serif font-bold text-[#4A4031] mb-2">{stat.title}</h5>
+                            <p className="text-[10px] text-[#C5A059] font-bold uppercase tracking-[0.3em] mb-8">Honored {stat.honored} of {stat.planned} Invitations</p>
+                            <div className="h-2 w-full bg-white rounded-full overflow-hidden border-2 border-[#F4EBD0] shadow-inner">
+                              <div className="h-full gold-gradient transition-all duration-[1500ms]" style={{ width: `${stat.consistency}%` }}></div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="bg-[#FCF9F2] p-12 md:p-16 rounded-[4.5rem] border-l-[12px] border-[#C5A059] shadow-inner relative">
+                      <div className="absolute top-8 right-12 p-8 opacity-5 group-hover:opacity-10 transition-opacity"><svg className="w-24 h-24" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg></div>
+                      <span className="text-[11px] font-bold text-[#C5A059] uppercase tracking-[0.6em] mb-10 inline-block">The Oracle's Echo</span>
+                      <p className="text-3xl text-[#4A4031] leading-relaxed italic font-medium font-serif max-w-3xl">"{ev.aiSummary}"</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Check-In Modal Overlay */}
+      {focusedGoal && (
+        <div className="fixed inset-0 z-[200] bg-[#4A4031]/80 backdrop-blur-2xl flex items-center justify-center p-6 animate-fade-in">
+          <div className="w-full max-w-2xl bg-white p-16 rounded-[5rem] shadow-2xl border-4 border-[#C5A059]/20 relative overflow-hidden">
+            <div className="absolute top-0 right-0 w-64 h-64 bg-[#F4EBD0]/20 rounded-bl-[15rem]"></div>
+            <div className="relative z-10 space-y-12">
+              <div className="flex justify-between items-start">
+                <div className="space-y-2">
+                   <span className="text-[10px] font-bold text-[#C5A059] uppercase tracking-[0.5em]">The Practice</span>
+                   <h2 className="text-5xl font-serif text-[#4A4031] font-bold italic">{focusedGoal.title}</h2>
+                </div>
+                <button onClick={() => setFocusedGoal(null)} className="p-3 text-[#C5A059] hover:bg-[#FCF9F2] rounded-full transition-all"><svg className="w-10 h-10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"/></svg></button>
+              </div>
+              
+              <form onSubmit={handleIndividualCheckIn} className="space-y-12">
+                <div className="space-y-8">
+                  <label className="block text-[11px] font-bold text-[#C5A059] uppercase tracking-[0.4em]">Internal Quality</label>
+                  <div className="flex flex-wrap gap-4">
+                    {MOODS.map(m => (
+                      <button key={m.label} type="button" onClick={() => setCheckInMood(m.label)} className={`px-6 py-4 rounded-3xl border-2 transition-all duration-500 text-[10px] font-bold uppercase tracking-[0.3em] flex items-center gap-3 ${checkInMood === m.label ? 'gold-gradient text-white border-transparent shadow-xl scale-110' : 'bg-[#FCF9F2] text-[#9A7B4F] border-[#F4EBD0] hover:border-[#C5A059]/40'}`}>{m.emoji} {m.label}</button>
+                    ))}
+                  </div>
+                </div>
+                
+                <div className="space-y-8">
+                  <div className="flex justify-between items-center">
+                    <label className="block text-[11px] font-bold text-[#C5A059] uppercase tracking-[0.4em]">Honored Minutes</label>
+                    <span className="text-3xl font-serif font-bold text-[#4A4031]">{checkInMins}m</span>
+                  </div>
+                  <input type="range" min="5" max={Math.max(120, focusedGoal.durationMinutes * 2)} step="5" value={checkInMins} onChange={(e) => setCheckInMins(parseInt(e.target.value))} className="w-full h-3 bg-[#F4EBD0] rounded-full appearance-none cursor-pointer accent-[#C5A059]" />
+                </div>
+                
+                <div className="space-y-8">
+                  <label className="block text-[11px] font-bold text-[#C5A059] uppercase tracking-[0.4em]">Shared Clarity</label>
+                  <textarea value={checkInReflection} onChange={(e) => setCheckInReflection(e.target.value)} placeholder="What did this movement reveal to you?" className="w-full h-40 p-8 bg-[#FCF9F2] border-2 border-[#F4EBD0] rounded-[3rem] text-lg font-serif italic outline-none focus:border-[#C5A059] transition-all shadow-inner" />
+                </div>
+                
+                <button type="submit" disabled={isSubmitting} className="w-full py-6 gold-gradient text-white rounded-[2.5rem] font-bold uppercase tracking-[0.6em] text-xs shadow-2xl disabled:opacity-50 hover:tracking-[0.8em] hover:scale-[1.02] transition-all">
+                  {isSubmitting ? 'Weaving...' : 'Inscribe Presence'}
+                </button>
+              </form>
+            </div>
           </div>
         </div>
       )}
+
+      {/* SVG Gradient Definitions */}
+      <svg className="hidden">
+        <defs>
+          <linearGradient id="goldGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#C5A059" />
+            <stop offset="100%" stopColor="#9A7B4F" />
+          </linearGradient>
+        </defs>
+      </svg>
     </div>
   );
 };
