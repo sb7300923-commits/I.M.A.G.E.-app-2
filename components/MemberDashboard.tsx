@@ -205,6 +205,37 @@ const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
     setEditingGoal(null);
   };
 
+  const handleQuickHonoring = async (goal: Goal) => {
+    if (isSubmitting || !localUser.cohortId) return;
+    
+    const todayStr = new Date().toISOString().split('T')[0];
+    const alreadyHonored = getGoalStatusForToday(goal.goalId);
+    
+    if (alreadyHonored) return; 
+
+    setIsSubmitting(true);
+    const checkIn: CheckIn = {
+      checkInId: Date.now().toString(),
+      userId: localUser.userId,
+      cohortId: localUser.cohortId,
+      date: todayStr,
+      mood: 'Calm',
+      reflection: `Honored ${goal.title}.`,
+      goalLogs: [{ goalId: goal.goalId, minutesSpent: goal.durationMinutes }],
+      aiResponse: "A simple moment of presence, honored."
+    };
+
+    StorageService.saveCheckIn(checkIn);
+    // Refresh local state by re-fetching check-ins
+    const updatedCheckIns = StorageService.getCheckIns(localUser.userId, localUser.cohortId);
+    setCheckIns(updatedCheckIns.reverse());
+    
+    const updatedNudges = { ...activeNudges };
+    delete updatedNudges[goal.goalId];
+    setActiveNudges(updatedNudges);
+    setIsSubmitting(false);
+  };
+
   const handleIndividualCheckIn = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!focusedGoal || !localUser.cohortId) return;
@@ -232,7 +263,8 @@ const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
     };
 
     StorageService.saveCheckIn(checkIn);
-    setCheckIns([checkIn, ...checkIns]);
+    const updatedCheckIns = StorageService.getCheckIns(localUser.userId, localUser.cohortId);
+    setCheckIns(updatedCheckIns.reverse());
     
     const updatedNudges = { ...activeNudges };
     delete updatedNudges[focusedGoal.goalId];
@@ -315,6 +347,19 @@ const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
   const isGoalScheduledForToday = (goal: Goal) => {
     const today = new Date().getDay();
     return goal.daysOfWeek.includes(today);
+  };
+
+  const openReflectionModal = (goal: Goal, existingCheckIn?: CheckIn) => {
+    setFocusedGoal(goal);
+    if (existingCheckIn) {
+      setCheckInMood(existingCheckIn.mood);
+      setCheckInReflection(existingCheckIn.reflection);
+      setCheckInMins(existingCheckIn.goalLogs[0]?.minutesSpent || goal.durationMinutes);
+    } else {
+      setCheckInMood('Calm');
+      setCheckInReflection('');
+      setCheckInMins(goal.durationMinutes);
+    }
   };
 
   if (!localUser.onboardingCompleted) {
@@ -669,38 +714,66 @@ const MemberDashboard: React.FC<MemberDashboardProps> = ({ user }) => {
                     {goals.filter(g => g.status === 'active' && isGoalScheduledForToday(g)).map(goal => {
                       const todayCheckIn = getGoalStatusForToday(goal.goalId);
                       return (
-                        <div key={goal.goalId} className={`p-10 rounded-[3rem] border-2 transition-all duration-1000 relative overflow-hidden group ${todayCheckIn ? 'border-[#C5A059] bg-[#FCF9F2] shadow-inner' : 'border-[#F4EBD0] bg-white hover:border-[#C5A059]/30'}`}>
-                          <div className="flex justify-between items-start mb-8">
-                            <h4 className="text-2xl font-serif font-bold text-[#4A4031] italic group-hover:text-[#C5A059] transition-colors">{goal.title}</h4>
-                            {todayCheckIn && (
-                              <div className="w-10 h-10 gold-gradient rounded-full flex items-center justify-center text-white shadow-lg animate-fade-in">
-                                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"/></svg>
+                        <div key={goal.goalId} className={`p-10 rounded-[4rem] border-2 transition-all duration-1000 relative overflow-hidden group ${todayCheckIn ? 'border-[#C5A059] bg-[#FCF9F2] shadow-inner' : 'border-[#F4EBD0] bg-white hover:border-[#C5A059]/30'}`}>
+                          <div className="flex justify-between items-start gap-4">
+                            <div className="flex-grow">
+                              <h4 className="text-2xl font-serif font-bold text-[#4A4031] italic group-hover:text-[#C5A059] transition-colors mb-2">{goal.title}</h4>
+                              <p className="text-[10px] text-[#9A7B4F] font-bold uppercase tracking-widest">
+                                {todayCheckIn ? "Movement Inscribed" : `${goal.durationMinutes}m Invitation`}
+                              </p>
+                            </div>
+                            
+                            {/* Checklist System: Locked once checked */}
+                            <button 
+                              onClick={() => !todayCheckIn && handleQuickHonoring(goal)}
+                              disabled={isSubmitting}
+                              className={`w-14 h-14 rounded-full border-2 flex items-center justify-center transition-all duration-500 flex-shrink-0 ${todayCheckIn ? 'gold-gradient border-transparent shadow-lg text-white cursor-default' : 'border-[#F4EBD0] hover:border-[#C5A059] hover:shadow-md cursor-pointer'}`}
+                              aria-label={todayCheckIn ? "Presence Confirmed" : "Quickly Inscribe Presence"}
+                            >
+                              {todayCheckIn ? (
+                                <svg className="w-8 h-8 animate-fade-in" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 13l4 4L19 7"/></svg>
+                              ) : (
+                                <div className="w-3 h-3 rounded-full bg-[#F4EBD0] group-hover:bg-[#C5A059]/40 transition-colors"></div>
+                              )}
+                            </button>
+                          </div>
+                          
+                          <div className="mt-8 pt-8 border-t border-[#F4EBD0]">
+                            {todayCheckIn ? (
+                              <div className="space-y-4">
+                                <p className="text-sm text-[#9A7B4F] font-serif italic leading-relaxed line-clamp-2">"{todayCheckIn.reflection}"</p>
+                                <div className="flex justify-between items-center">
+                                  <div className="flex gap-2 text-[8px] font-bold text-[#C5A059] uppercase tracking-widest">
+                                    <span>{todayCheckIn.mood} Presence</span>
+                                  </div>
+                                  <button 
+                                    onClick={() => openReflectionModal(goal, todayCheckIn)}
+                                    className="text-[8px] font-bold text-[#9A7B4F] hover:text-[#C5A059] uppercase tracking-widest transition-colors flex items-center gap-1"
+                                  >
+                                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
+                                    Deepen Insight
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex justify-between items-center">
+                                <button 
+                                  onClick={() => openReflectionModal(goal)} 
+                                  className="text-[#C5A059] text-[9px] font-bold uppercase tracking-[0.4em] hover:tracking-[0.5em] transition-all flex items-center gap-2"
+                                >
+                                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
+                                  Add Reflection
+                                </button>
+                                <span className="text-[8px] font-bold text-[#9A7B4F]/40 uppercase tracking-widest">Awaiting presence</span>
                               </div>
                             )}
                           </div>
-                          
-                          {todayCheckIn ? (
-                            <div className="space-y-4">
-                              <p className="text-sm text-[#9A7B4F] font-serif italic leading-relaxed line-clamp-3">"{todayCheckIn.reflection}"</p>
-                              <div className="pt-4 border-t border-[#F4EBD0] flex justify-between items-center">
-                                <span className="text-[8px] font-bold text-[#C5A059] uppercase tracking-widest">{todayCheckIn.mood} Quality</span>
-                                <span className="text-[8px] font-bold text-[#C5A059] uppercase tracking-widest">Honored</span>
-                              </div>
-                            </div>
-                          ) : (
-                            <button 
-                              onClick={() => { setFocusedGoal(goal); setCheckInMins(goal.durationMinutes); }} 
-                              className="w-full py-4 bg-white text-[#C5A059] border-2 border-[#F4EBD0] rounded-2xl text-[10px] font-bold uppercase tracking-[0.4em] hover:border-[#C5A059] hover:bg-[#FCF9F2] transition-all"
-                            >
-                              Step Inside
-                            </button>
-                          )}
                         </div>
                       );
                     })}
                     {goals.filter(g => g.status === 'active' && isGoalScheduledForToday(g)).length === 0 && (
                       <div className="col-span-full py-16 text-center">
-                         <p className="text-lg text-[#9A7B4F] italic font-serif">"There are no scheduled movements for today. A time for rest is also a time for growth."</p>
+                         <p className="text-lg text-[#9A7B4F] italic font-serif">"There are no scheduled movements for today. A season for rest is also a path toward growth."</p>
                       </div>
                     )}
                   </div>

@@ -119,7 +119,6 @@ export const StorageService = {
 
   getGoals: (userId: string, cohortId: string): Goal[] => {
     const current = StorageService._requireAuth();
-    // CRITICAL: Even admins cannot view another member's goals
     if (current.userId !== userId) throw new Error("Sanctity Breach: You may only view your own Pillars.");
     
     const all = JSON.parse(localStorage.getItem(KEYS.GOALS) || '[]') as Goal[];
@@ -147,7 +146,6 @@ export const StorageService = {
 
   getCheckIns: (userId: string, cohortId: string): CheckIn[] => {
     const current = StorageService._requireAuth();
-    // CRITICAL: Even admins cannot view another member's reflections
     if (current.userId !== userId) throw new Error("Sanctity Breach: Reflections are for the seeker only.");
     
     const all = JSON.parse(localStorage.getItem(KEYS.CHECKINS) || '[]') as CheckIn[];
@@ -158,13 +156,27 @@ export const StorageService = {
     const current = StorageService._requireAuth();
     if (current.userId !== checkIn.userId) throw new Error("Sanctity Breach.");
     const all = JSON.parse(localStorage.getItem(KEYS.CHECKINS) || '[]') as CheckIn[];
-    all.push(checkIn);
+    
+    // Check if an entry for this specific goal and date already exists
+    // We assume 1 goal log per Quick CheckIn as per current MemberDashboard logic
+    const goalId = checkIn.goalLogs[0]?.goalId;
+    const existingIndex = all.findIndex(ci => 
+      ci.userId === checkIn.userId && 
+      ci.date === checkIn.date && 
+      ci.goalLogs.some(log => log.goalId === goalId)
+    );
+
+    if (existingIndex > -1) {
+      all[existingIndex] = checkIn;
+    } else {
+      all.push(checkIn);
+    }
+    
     localStorage.setItem(KEYS.CHECKINS, JSON.stringify(all));
   },
 
   getEvaluations: (userId: string, cohortId: string): WeeklyEvaluation[] => {
     const current = StorageService._requireAuth();
-    // CRITICAL: Even admins cannot view another member's evaluations
     if (current.userId !== userId) throw new Error("Sanctity Breach.");
     const all = JSON.parse(localStorage.getItem(KEYS.EVALUATIONS) || '[]') as WeeklyEvaluation[];
     return all.filter(e => e.userId === userId && e.cohortId === cohortId);
@@ -188,7 +200,6 @@ export const StorageService = {
   },
 
   getCohortAggregates: (cohortId: string) => {
-    // Both Members and Admins can view anonymized aggregates
     StorageService._requireAuth();
     const allCheckIns = JSON.parse(localStorage.getItem(KEYS.CHECKINS) || '[]') as CheckIn[];
     const allEvaluations = JSON.parse(localStorage.getItem(KEYS.EVALUATIONS) || '[]') as WeeklyEvaluation[];
@@ -221,7 +232,7 @@ export const StorageService = {
       dailyPresence,
       activeMembersCount: new Set(cohortCheckIns.map(ci => ci.userId)).size,
       weeklyTrends: Array.from({ length: 4 }, (_, i) => {
-        const weekNum = i + 1; // Simplification for MVP trends
+        const weekNum = i + 1; 
         const evals = cohortEvaluations.filter(e => e.weekNumber === weekNum);
         return { week: weekNum, integrity: evals.length > 0 ? Math.round(evals.reduce((a, b) => a + b.overallConsistency, 0) / evals.length) : 0 };
       })
